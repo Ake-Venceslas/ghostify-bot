@@ -13,7 +13,10 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    jidDecode
+    jidDecode,
+    proto,
+    extractMessageContent,
+    downloadMediaMessage
 } = require('@whiskeysockets/baileys');
 const QRCode = require("qrcode");
 const pino = require("pino");
@@ -55,9 +58,170 @@ const commands = new Map();
 const commandFolder = path.join(__dirname, 'commands');
 if (!fs.existsSync(commandFolder)) fs.mkdirSync(commandFolder);
 
-// --- Cache en mémoire des messages récents (pour !extract sur les vues uniques) ---
+// --- Cache en mémoire + persistance légère des messages récents (pour !extract sur les vues uniques) ---
 const MAX_CACHED_MESSAGES = 500;
+const MAX_PERSISTED_MEDIA = 100;
+const MAX_VIEWONCE_FILES = 30;
+const MAX_VIEWONCE_BYTES = 25 * 1024 * 1024;
+const MESSAGE_CACHE_FILE = path.join(__dirname, 'temp', 'message_cache.json');
+const VIEWONCE_CACHE_DIR = path.join(__dirname, 'temp', 'viewonce_cache');
 const messageStore = new Map();
+const silentBaileysLogger = pino({ level: 'silent' });
+
+function extractMediaFromMessage(message) {
+    if (!message) return null;
+    const unwrapped = extractMessageContent(message);
+    if (!unwrapped) return null;
+    if (unwrapped.imageMessage) return { mediaType: 'image', mediaContent: unwrapped.imageMessage };
+    if (unwrapped.videoMessage) return { mediaType: 'video', mediaContent: unwrapped.videoMessage };
+    if (unwrapped.audioMessage) return { mediaType: 'audio', mediaContent: unwrapped.audioMessage };
+    if (unwrapped.documentMessage) return { mediaType: 'document', mediaContent: unwrapped.documentMessage };
+    return null;
+}
+
+function isViewOnceMessage(message) {
+    if (!message) return false;
+    if (
+        message.viewOnceMessage ||
+        message.viewOnceMessageV2 ||
+        message.viewOnceMessageV2Extension ||
+        message.ephemeralMessage?.message?.viewOnceMessage ||
+        message.ephemeralMessage?.message?.viewOnceMessageV2 ||
+        message.ephemeralMessage?.message?.viewOnceMessageV2Extension
+    ) {
+        return true;
+    }
+    const media = extractMediaFromMessage(message);
+    return Boolean(media?.mediaContent?.viewOnce);
+}
+
+function sanitizeCacheId(id) {
+    return String(id).replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function getCachedViewOnce(id) {
+    if (!id) return null;
+    try {
+        const safeId = sanitizeCacheId(id);
+        const metaPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.json`);
+        const binPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.bin`);
+        if (!fs.existsSync(metaPath) || !fs.existsSync(binPath)) return null;
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        const buffer = fs.readFileSync(binPath);
+        if (!meta?.mediaType || !buffer?.length) return null;
+        return { ...meta, buffer };
+    } catch {
+        return null;
+    }
+}
+
+function pruneViewOnceCache() {
+    try {
+        if (!fs.existsSync(VIEWONCE_CACHE_DIR)) return;
+        const metaFiles = fs.readdirSync(VIEWONCE_CACHE_DIR)
+            .filter(f => f.endsWith('.json'))
+            .map(f => ({
+                name: f,
+                mtime: fs.statSync(path.join(VIEWONCE_CACHE_DIR, f)).mtimeMs
+            }))
+            .sort((a, b) => a.mtime - b.mtime);
+
+        while (metaFiles.length > MAX_VIEWONCE_FILES) {
+            const oldest = metaFiles.shift();
+            const base = oldest.name.replace(/\.json$/, '');
+            try { fs.unlinkSync(path.join(VIEWONCE_CACHE_DIR, `${base}.json`)); } catch {}
+            try { fs.unlinkSync(path.join(VIEWONCE_CACHE_DIR, `${base}.bin`)); } catch {}
+        }
+    } catch {}
+}
+
+async function precacheViewOnce(sock, m) {
+    try {
+        if (!m?.key?.id || !m?.message || !isViewOnceMessage(m.message)) return;
+        const media = extractMediaFromMessage(m.message);
+        if (!media?.mediaContent?.mediaKey || (!media.mediaContent.url && !media.mediaContent.directPath)) return;
+
+        const safeId = sanitizeCacheId(m.key.id);
+        const metaPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.json`);
+        const binPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.bin`);
+        if (fs.existsSync(metaPath) && fs.existsSync(binPath)) return;
+
+        const buffer = await downloadMediaMessage(
+            m,
+            'buffer',
+            {},
+            {
+                logger: silentBaileysLogger,
+                reuploadRequest: sock.updateMediaMessage
+            }
+        );
+        if (!buffer || buffer.length === 0 || buffer.length > MAX_VIEWONCE_BYTES) return;
+
+        if (!fs.existsSync(VIEWONCE_CACHE_DIR)) fs.mkdirSync(VIEWONCE_CACHE_DIR, { recursive: true });
+        fs.writeFileSync(binPath, buffer);
+        fs.writeFileSync(metaPath, JSON.stringify({
+            mediaType: media.mediaType,
+            mimetype: media.mediaContent.mimetype || '',
+            fileName: media.mediaContent.fileName || ''
+        }));
+        pruneViewOnceCache();
+        console.log(`[Cache] 📸 Vue unique pré-téléchargée (${m.key.id}, ${buffer.length} bytes)`);
+    } catch (err) {
+        console.warn(`[Cache] ⚠️ Pré-téléchargement vue unique échoué (${m?.key?.id}):`, err.message);
+    }
+}
+
+function hasMediaPayload(message) {
+    const unwrapped = extractMessageContent(message);
+    if (!unwrapped) return false;
+    return Boolean(
+        unwrapped.imageMessage ||
+        unwrapped.videoMessage ||
+        unwrapped.audioMessage ||
+        unwrapped.documentMessage
+    );
+}
+
+function loadPersistedMessages() {
+    try {
+        if (!fs.existsSync(MESSAGE_CACHE_FILE)) return;
+        const raw = JSON.parse(fs.readFileSync(MESSAGE_CACHE_FILE, 'utf8'));
+        if (!Array.isArray(raw)) return;
+        for (const item of raw) {
+            if (!item?.id || !item?.b64) continue;
+            const decoded = proto.WebMessageInfo.decode(Buffer.from(item.b64, 'base64'));
+            if (decoded?.key?.id && decoded?.message) {
+                messageStore.set(decoded.key.id, decoded);
+            }
+        }
+        console.log(`[Cache] ✅ ${messageStore.size} message(s) média restaurés.`);
+    } catch (err) {
+        console.warn('[Cache] ⚠️ Impossible de charger le cache:', err.message);
+    }
+}
+
+let saveCacheTimer = null;
+function scheduleSaveMediaCache() {
+    if (saveCacheTimer) return;
+    saveCacheTimer = setTimeout(() => {
+        saveCacheTimer = null;
+        try {
+            const dir = path.dirname(MESSAGE_CACHE_FILE);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            const mediaEntries = [];
+            for (const [id, m] of messageStore.entries()) {
+                if (hasMediaPayload(m.message)) {
+                    const bytes = proto.WebMessageInfo.encode(m).finish();
+                    mediaEntries.push({ id, b64: Buffer.from(bytes).toString('base64') });
+                }
+            }
+            const trimmed = mediaEntries.slice(-MAX_PERSISTED_MEDIA);
+            fs.writeFileSync(MESSAGE_CACHE_FILE, JSON.stringify(trimmed));
+        } catch (err) {
+            console.warn('[Cache] ⚠️ Impossible de sauvegarder le cache:', err.message);
+        }
+    }, 1000);
+}
 
 function cacheMessage(m) {
     if (!m?.key?.id || !m?.message) return;
@@ -66,7 +230,12 @@ function cacheMessage(m) {
         const oldestKey = messageStore.keys().next().value;
         messageStore.delete(oldestKey);
     }
+    if (hasMediaPayload(m.message)) {
+        scheduleSaveMediaCache();
+    }
 }
+
+loadPersistedMessages();
 
 function loadCommands() {
     commands.clear();
@@ -137,6 +306,7 @@ async function startBot() {
         auth: state,
         logger: pino({ level: "silent" }),
         printQRInTerminal: false,
+        getMessage: async (key) => messageStore.get(key?.id)?.message,
     });
 
     // --- Gestion de la connexion ---
@@ -177,11 +347,20 @@ async function startBot() {
 
     sock.ev.on("creds.update", saveCreds);
 
+    sock.ev.on("messaging-history.set", ({ messages }) => {
+        if (!Array.isArray(messages)) return;
+        for (const m of messages) {
+            cacheMessage(m);
+        }
+        console.log(`[Cache] 🔄 Synchronisation historique: ${messages.length} message(s) traités.`);
+    });
+
     // --- Gestion des messages ---
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
         if (Array.isArray(messages)) {
             for (const m of messages) {
                 cacheMessage(m);
+                precacheViewOnce(sock, m);
             }
         }
         if (type !== "notify" || !messages[0]?.message) return;
@@ -323,7 +502,7 @@ async function startBot() {
                 if (!senderIsAdmin) return replyWithTag(sock, remoteJid, msg, "⛔ Seuls les admins peuvent utiliser cette commande.");
             }
 
-            await command.run({ sock, msg, args, replyWithTag, commands, db, messageStore });
+            await command.run({ sock, msg, args, replyWithTag, commands, db, messageStore, getCachedViewOnce });
             await db.incrementCommandCount(senderId);
         } catch (err) {
             console.error(`[ERREUR] Commande "${commandName}" :`, err);
