@@ -13,20 +13,32 @@ const MIN_FILE_BYTES = 10 * 1024; // 10 KB
 const DOWNLOAD_TIMEOUT_MS = 60000;
 
 let ytdlModulePromise = null;
-let ytdlInstance = null;
+let fastYtdlInstance = null;
+let defaultYtdlInstance = null;
 
 async function getYtdl() {
     if (!ytdlModulePromise) {
         ytdlModulePromise = import('@distube/ytdl-core');
     }
     const mod = await ytdlModulePromise;
-    if (!ytdlInstance) {
-        ytdlInstance = new mod.Ytdl({
-            timeoutMs: 25000,
-            ...(process.env.YT_COOKIE ? { cookie: process.env.YT_COOKIE } : {}),
+    const baseOpts = {
+        timeoutMs: 30000,
+        ...(process.env.YT_COOKIE ? { cookie: process.env.YT_COOKIE } : {}),
+    };
+    if (!fastYtdlInstance) {
+        fastYtdlInstance = new mod.Ytdl({
+            ...baseOpts,
+            clients: [mod.Client.VisionOS, mod.Client.Tv, mod.Client.WebEmbedded],
         });
     }
-    return { ytdl: ytdlInstance, Quality: mod.Quality };
+    if (!defaultYtdlInstance) {
+        defaultYtdlInstance = new mod.Ytdl(baseOpts);
+    }
+    return {
+        ytdl: fastYtdlInstance,
+        fallbackYtdl: defaultYtdlInstance,
+        Quality: mod.Quality,
+    };
 }
 
 function formatDuration(seconds) {
@@ -134,37 +146,41 @@ async function searchYouTubeCandidates(query) {
 }
 
 async function downloadFromYouTube(candidate, outputPath) {
-    const { ytdl, Quality } = await getYtdl();
-    const controller = new AbortController();
-    const lookupTimer = setTimeout(() => controller.abort(), 30000);
+    const { ytdl, fallbackYtdl, Quality } = await getYtdl();
 
-    let info;
-    try {
-        info = await ytdl.getInfo(candidate.url, { signal: controller.signal });
-    } finally {
-        clearTimeout(lookupTimer);
+    for (const [label, client] of [['rapide', ytdl], ['complet', fallbackYtdl]]) {
+        const controller = new AbortController();
+        const lookupTimer = setTimeout(() => controller.abort(), 45000);
+        try {
+            const info = await client.getInfo(candidate.url, { signal: controller.signal });
+            clearTimeout(lookupTimer);
+
+            const audioFormats = (info.formats || []).filter(f => f.hasAudio && !f.hasVideo);
+            const streamFilter = audioFormats.length > 0
+                ? (f => f.hasAudio && !f.hasVideo)
+                : (f => f.hasAudio);
+
+            const stream = client.download(info, {
+                quality: Quality.HighestAudio,
+                filter: streamFilter,
+            });
+
+            await transcodeStreamToMp3(stream, outputPath, DOWNLOAD_TIMEOUT_MS);
+
+            if (!isValidMp3File(outputPath)) {
+                throw new Error('Fichier MP3 généré invalide ou trop volumineux');
+            }
+
+            return {
+                title: info.videoDetails?.title || candidate.title,
+                timestamp: candidate.timestamp || formatDuration(info.videoDetails?.lengthSeconds),
+            };
+        } catch (err) {
+            clearTimeout(lookupTimer);
+            console.warn(`[PLAY] Client ${label} échoué (${candidate.title}):`, err.message);
+            if (label === 'complet') throw err;
+        }
     }
-
-    const audioFormats = (info.formats || []).filter(f => f.hasAudio && !f.hasVideo);
-    const streamFilter = audioFormats.length > 0
-        ? (f => f.hasAudio && !f.hasVideo)
-        : (f => f.hasAudio);
-
-    const stream = ytdl.download(info, {
-        quality: Quality.HighestAudio,
-        filter: streamFilter,
-    });
-
-    await transcodeStreamToMp3(stream, outputPath, DOWNLOAD_TIMEOUT_MS);
-
-    if (!isValidMp3File(outputPath)) {
-        throw new Error('Fichier MP3 généré invalide ou trop volumineux');
-    }
-
-    return {
-        title: info.videoDetails?.title || candidate.title,
-        timestamp: candidate.timestamp || formatDuration(info.videoDetails?.lengthSeconds),
-    };
 }
 
 async function downloadFromConfiguredCobalt(candidate, outputPath) {

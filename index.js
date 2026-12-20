@@ -59,13 +59,15 @@ const commandFolder = path.join(__dirname, 'commands');
 if (!fs.existsSync(commandFolder)) fs.mkdirSync(commandFolder);
 
 // --- Cache en mémoire + persistance légère des messages récents (pour !extract sur les vues uniques) ---
-const MAX_CACHED_MESSAGES = 500;
+const MAX_CACHED_MESSAGES = 2000;
+const MAX_HISTORY_CACHED = 500;
 const MAX_PERSISTED_MEDIA = 100;
 const MAX_VIEWONCE_FILES = 30;
 const MAX_VIEWONCE_BYTES = 25 * 1024 * 1024;
 const MESSAGE_CACHE_FILE = path.join(__dirname, 'temp', 'message_cache.json');
 const VIEWONCE_CACHE_DIR = path.join(__dirname, 'temp', 'viewonce_cache');
 const messageStore = new Map();
+const historyMessageStore = new Map();
 const unavailableViewOnceIds = new Set();
 const viewOnceInFlight = new Map();
 const silentBaileysLogger = pino({ level: 'silent' });
@@ -246,7 +248,7 @@ function scheduleSaveMediaCache() {
     }, 1000);
 }
 
-function cacheMessage(m) {
+function cacheMessage(m, fromHistory = false) {
     if (!m?.key?.id) return;
     if (m.key.isViewOnce && !m.message) {
         unavailableViewOnceIds.add(m.key.id);
@@ -258,6 +260,17 @@ function cacheMessage(m) {
     }
     if (!m.message) return;
     unavailableViewOnceIds.delete(m.key.id);
+
+    if (fromHistory) {
+        if (!hasMediaPayload(m.message)) return;
+        historyMessageStore.set(m.key.id, m);
+        if (historyMessageStore.size > MAX_HISTORY_CACHED) {
+            const oldestKey = historyMessageStore.keys().next().value;
+            historyMessageStore.delete(oldestKey);
+        }
+        return;
+    }
+
     messageStore.set(m.key.id, m);
     if (messageStore.size > MAX_CACHED_MESSAGES) {
         const oldestKey = messageStore.keys().next().value;
@@ -266,6 +279,11 @@ function cacheMessage(m) {
     if (hasMediaPayload(m.message)) {
         scheduleSaveMediaCache();
     }
+}
+
+function getStoredMessage(id) {
+    if (!id) return null;
+    return messageStore.get(id) || historyMessageStore.get(id) || null;
 }
 
 loadPersistedMessages();
@@ -341,8 +359,11 @@ async function startBot() {
         logger: pino({ level: "silent" }),
         printQRInTerminal: false,
         markOnlineOnConnect: false,
-        syncFullHistory: true,
-        getMessage: async (key) => messageStore.get(key?.id)?.message,
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: (msg) =>
+            msg?.syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+            msg?.syncType === proto.HistorySync.HistorySyncType.RECENT,
+        getMessage: async (key) => getStoredMessage(key?.id)?.message,
     });
 
     // --- Gestion de la connexion ---
@@ -373,6 +394,7 @@ async function startBot() {
             }
         } else if (connection === "open") {
             latestQR = null;
+            sock.sendPresenceUpdate('unavailable').catch(() => {});
             console.log("");
             console.log("═══════════════════════════════════════");
             console.log(`✅ ${BOT_NAME} connecté à WhatsApp !`);
@@ -386,10 +408,16 @@ async function startBot() {
 
     sock.ev.on("messaging-history.set", ({ messages }) => {
         if (!Array.isArray(messages)) return;
+        let mediaCount = 0;
         for (const m of messages) {
-            cacheMessage(m);
+            if (m?.message && hasMediaPayload(m.message)) {
+                cacheMessage(m, true);
+                mediaCount++;
+            }
         }
-        console.log(`[Cache] 🔄 Synchronisation historique: ${messages.length} message(s) traités.`);
+        if (mediaCount > 0) {
+            console.log(`[Cache] 🔄 Synchronisation récente: ${mediaCount} média(s) indexé(s).`);
+        }
     });
 
     sock.ev.on("group-participants.update", async ({ id, participants, action, author }) => {
@@ -584,7 +612,7 @@ async function handleIncomingMessage(sock, msg) {
                 replyWithTag,
                 commands,
                 db,
-                messageStore,
+                messageStore: { get: getStoredMessage },
                 getCachedViewOnce: awaitAndGetCachedViewOnce,
                 unavailableViewOnceIds
             });
