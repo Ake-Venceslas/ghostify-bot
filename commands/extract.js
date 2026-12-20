@@ -16,10 +16,24 @@ function detectMedia(content) {
 
     if (unwrapped.imageMessage) return { mediaType: 'image', mediaContent: unwrapped.imageMessage };
     if (unwrapped.videoMessage) return { mediaType: 'video', mediaContent: unwrapped.videoMessage };
+    if (unwrapped.ptvMessage) return { mediaType: 'video', mediaContent: unwrapped.ptvMessage };
     if (unwrapped.audioMessage) return { mediaType: 'audio', mediaContent: unwrapped.audioMessage };
+    if (unwrapped.stickerMessage) return { mediaType: 'sticker', mediaContent: unwrapped.stickerMessage };
     if (unwrapped.documentMessage) return { mediaType: 'document', mediaContent: unwrapped.documentMessage };
 
     return { mediaType: null, mediaContent: null };
+}
+
+function getContextInfo(message) {
+    const unwrapped = extractMessageContent(message) || message;
+    return (
+        unwrapped?.extendedTextMessage?.contextInfo ||
+        unwrapped?.imageMessage?.contextInfo ||
+        unwrapped?.videoMessage?.contextInfo ||
+        unwrapped?.documentMessage?.contextInfo ||
+        message?.extendedTextMessage?.contextInfo ||
+        null
+    );
 }
 
 function hasDownloadKeys(mediaContent) {
@@ -31,12 +45,14 @@ function buildSendObj(mediaType, buffer, mime, fileName) {
     const ext = rawExt || (
         mediaType === 'image' ? 'jpg' :
         mediaType === 'video' ? 'mp4' :
-        mediaType === 'audio' ? 'ogg' : 'bin'
+        mediaType === 'audio' ? 'ogg' :
+        mediaType === 'sticker' ? 'webp' : 'bin'
     );
 
     if (mediaType === 'image') return { image: buffer, caption: "📸 Média extrait" };
     if (mediaType === 'video') return { video: buffer, caption: "🎬 Média extrait" };
     if (mediaType === 'audio') return { audio: buffer, mimetype: mime || 'audio/ogg' };
+    if (mediaType === 'sticker') return { sticker: buffer };
     return {
         document: buffer,
         mimetype: mime || 'application/octet-stream',
@@ -46,24 +62,24 @@ function buildSendObj(mediaType, buffer, mime, fileName) {
 
 module.exports = {
     name: 'extract',
-    description: 'Extrait et sauvegarde un média (image, vidéo, audio, document), y compris view once.',
+    description: 'Extrait et sauvegarde un média (image, vidéo, audio, sticker, document), y compris view once.',
     adminOnly: false,
-    run: async ({ sock, msg, replyWithTag, messageStore, getCachedViewOnce }) => {
+    run: async ({ sock, msg, replyWithTag, messageStore, getCachedViewOnce, unavailableViewOnceIds }) => {
         try {
             const remoteJid = msg.key.remoteJid;
             const reactorJid = msg.key.fromMe ? remoteJid : (msg.key.participant || remoteJid);
 
-            const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
+            const contextInfo = getContextInfo(msg.message);
             const stanzaId = contextInfo?.stanzaId;
             const quotedMessage = contextInfo?.quotedMessage;
 
-            // 1. Vérifier si la vue unique a déjà été pré-téléchargée à réception
+            // 1. Vérifier si la vue unique a déjà été pré-téléchargée (ou est en cours de pré-téléchargement)
             const preCached = stanzaId && typeof getCachedViewOnce === 'function'
-                ? getCachedViewOnce(stanzaId)
+                ? await getCachedViewOnce(stanzaId)
                 : null;
 
             if (preCached) {
-                log(`[EXTRACT] Vue unique trouvée en pré-cache (${stanzaId}, ${preCached.buffer.length} bytes)`);
+                log(`[EXTRACT] Média trouvé en pré-cache (${stanzaId}, ${preCached.buffer.length} bytes)`);
                 await replyWithTag(sock, remoteJid, msg, '⏳ Envoi du média...');
                 const sendObj = buildSendObj(preCached.mediaType, preCached.buffer, preCached.mimetype, preCached.fileName);
                 await sock.sendMessage(reactorJid, sendObj, { quoted: reactorJid === remoteJid ? msg : undefined });
@@ -96,15 +112,26 @@ module.exports = {
             }
 
             const { mediaType, mediaContent } = detected;
+            const wasUnavailableViewOnce = Boolean(stanzaId && unavailableViewOnceIds?.has(stanzaId));
 
             log(
                 `[EXTRACT] stanzaId=${stanzaId || 'none'} cached=${Boolean(cachedMsg)} ` +
-                `type=${mediaType || 'none'} hasKey=${Boolean(mediaContent?.mediaKey)} ` +
-                `hasUrl=${Boolean(mediaContent?.url)} hasDirectPath=${Boolean(mediaContent?.directPath)}`
+                `unavailableVO=${wasUnavailableViewOnce} type=${mediaType || 'none'} ` +
+                `hasKey=${Boolean(mediaContent?.mediaKey)} hasUrl=${Boolean(mediaContent?.url)} ` +
+                `hasDirectPath=${Boolean(mediaContent?.directPath)}`
             );
 
+            if (wasUnavailableViewOnce && !hasDownloadKeys(mediaContent)) {
+                return replyWithTag(
+                    sock,
+                    remoteJid,
+                    msg,
+                    "❌ WhatsApp a bloqué l'envoi du contenu de cette vue unique vers l'appareil lié (`unavailable: view_once`). Ce média n'est accessible que sur le téléphone principal."
+                );
+            }
+
             if (!mediaType || !mediaContent) {
-                return replyWithTag(sock, remoteJid, msg, "❌ Veuillez répondre à une image, vidéo, audio ou document (view once inclus).");
+                return replyWithTag(sock, remoteJid, msg, "❌ Veuillez répondre à une image, vidéo, audio, sticker ou document (view once inclus).");
             }
 
             if (!hasDownloadKeys(mediaContent)) {
@@ -112,7 +139,7 @@ module.exports = {
                     sock,
                     remoteJid,
                     msg,
-                    "❌ Impossible de télécharger : WhatsApp n'a pas envoyé les clés de ce média au bot. Envoie/reçois une nouvelle vue unique pendant que le bot est connecté puis réponds avec `!extract`."
+                    "❌ Impossible de télécharger : les clés de déchiffrement de ce média sont absentes (message reçu avant le démarrage du bot ou vue unique restreinte par WhatsApp)."
                 );
             }
 

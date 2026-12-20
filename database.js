@@ -7,7 +7,8 @@ const DB_FILE = path.join(__dirname, 'data.json');
 
 // Structure de données
 let data = {
-    users: {}
+    users: {},
+    banned: {}
 };
 
 // Charger les données au démarrage
@@ -16,6 +17,8 @@ function loadData() {
         if (fs.existsSync(DB_FILE)) {
             const raw = fs.readFileSync(DB_FILE, 'utf8');
             data = JSON.parse(raw);
+            if (!data.users) data.users = {};
+            if (!data.banned) data.banned = {};
             log('Base de données JSON chargée.');
         } else {
             saveData();
@@ -23,7 +26,7 @@ function loadData() {
         }
     } catch (err) {
         console.error('Erreur chargement DB:', err);
-        data = { users: {} };
+        data = { users: {}, banned: {} };
     }
 }
 
@@ -84,9 +87,39 @@ function getTotalCommands() {
     });
 }
 
+function banUser(groupJid, userJid) {
+    return new Promise((resolve) => {
+        if (!groupJid || !userJid) return resolve();
+        if (!data.banned[groupJid]) data.banned[groupJid] = [];
+        if (!data.banned[groupJid].includes(userJid)) {
+            data.banned[groupJid].push(userJid);
+            saveData();
+        }
+        resolve();
+    });
+}
+
+function unbanUser(groupJid, userJid) {
+    return new Promise((resolve) => {
+        if (!groupJid || !userJid || !Array.isArray(data.banned[groupJid])) return resolve();
+        const before = data.banned[groupJid].length;
+        data.banned[groupJid] = data.banned[groupJid].filter(j => j !== userJid);
+        if (data.banned[groupJid].length !== before) saveData();
+        resolve();
+    });
+}
+
+function isUserBanned(groupJid, userJid) {
+    if (!groupJid || !userJid || !Array.isArray(data.banned[groupJid])) return false;
+    return data.banned[groupJid].includes(userJid);
+}
+
 module.exports = {
     getOrRegisterUser,
     incrementCommandCount,
     getTotalUsers,
     getTotalCommands,
+    banUser,
+    unbanUser,
+    isUserBanned,
 };

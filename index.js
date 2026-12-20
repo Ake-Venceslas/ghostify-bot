@@ -66,7 +66,10 @@ const MAX_VIEWONCE_BYTES = 25 * 1024 * 1024;
 const MESSAGE_CACHE_FILE = path.join(__dirname, 'temp', 'message_cache.json');
 const VIEWONCE_CACHE_DIR = path.join(__dirname, 'temp', 'viewonce_cache');
 const messageStore = new Map();
+const unavailableViewOnceIds = new Set();
+const viewOnceInFlight = new Map();
 const silentBaileysLogger = pino({ level: 'silent' });
+let isReconnecting = false;
 
 function extractMediaFromMessage(message) {
     if (!message) return null;
@@ -74,7 +77,9 @@ function extractMediaFromMessage(message) {
     if (!unwrapped) return null;
     if (unwrapped.imageMessage) return { mediaType: 'image', mediaContent: unwrapped.imageMessage };
     if (unwrapped.videoMessage) return { mediaType: 'video', mediaContent: unwrapped.videoMessage };
+    if (unwrapped.ptvMessage) return { mediaType: 'video', mediaContent: unwrapped.ptvMessage };
     if (unwrapped.audioMessage) return { mediaType: 'audio', mediaContent: unwrapped.audioMessage };
+    if (unwrapped.stickerMessage) return { mediaType: 'sticker', mediaContent: unwrapped.stickerMessage };
     if (unwrapped.documentMessage) return { mediaType: 'document', mediaContent: unwrapped.documentMessage };
     return null;
 }
@@ -136,39 +141,57 @@ function pruneViewOnceCache() {
 }
 
 async function precacheViewOnce(sock, m) {
-    try {
-        if (!m?.key?.id || !m?.message || !isViewOnceMessage(m.message)) return;
-        const media = extractMediaFromMessage(m.message);
-        if (!media?.mediaContent?.mediaKey || (!media.mediaContent.url && !media.mediaContent.directPath)) return;
+    const id = m?.key?.id;
+    if (!id || !m?.message || !isViewOnceMessage(m.message)) return;
+    if (viewOnceInFlight.has(id)) return viewOnceInFlight.get(id);
 
-        const safeId = sanitizeCacheId(m.key.id);
-        const metaPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.json`);
-        const binPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.bin`);
-        if (fs.existsSync(metaPath) && fs.existsSync(binPath)) return;
+    const task = (async () => {
+        try {
+            const media = extractMediaFromMessage(m.message);
+            if (!media?.mediaContent?.mediaKey || (!media.mediaContent.url && !media.mediaContent.directPath)) return;
 
-        const buffer = await downloadMediaMessage(
-            m,
-            'buffer',
-            {},
-            {
-                logger: silentBaileysLogger,
-                reuploadRequest: sock.updateMediaMessage
-            }
-        );
-        if (!buffer || buffer.length === 0 || buffer.length > MAX_VIEWONCE_BYTES) return;
+            const safeId = sanitizeCacheId(id);
+            const metaPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.json`);
+            const binPath = path.join(VIEWONCE_CACHE_DIR, `${safeId}.bin`);
+            if (fs.existsSync(metaPath) && fs.existsSync(binPath)) return;
 
-        if (!fs.existsSync(VIEWONCE_CACHE_DIR)) fs.mkdirSync(VIEWONCE_CACHE_DIR, { recursive: true });
-        fs.writeFileSync(binPath, buffer);
-        fs.writeFileSync(metaPath, JSON.stringify({
-            mediaType: media.mediaType,
-            mimetype: media.mediaContent.mimetype || '',
-            fileName: media.mediaContent.fileName || ''
-        }));
-        pruneViewOnceCache();
-        console.log(`[Cache] 📸 Vue unique pré-téléchargée (${m.key.id}, ${buffer.length} bytes)`);
-    } catch (err) {
-        console.warn(`[Cache] ⚠️ Pré-téléchargement vue unique échoué (${m?.key?.id}):`, err.message);
+            const buffer = await downloadMediaMessage(
+                m,
+                'buffer',
+                {},
+                {
+                    logger: silentBaileysLogger,
+                    reuploadRequest: sock.updateMediaMessage
+                }
+            );
+            if (!buffer || buffer.length === 0 || buffer.length > MAX_VIEWONCE_BYTES) return;
+
+            if (!fs.existsSync(VIEWONCE_CACHE_DIR)) fs.mkdirSync(VIEWONCE_CACHE_DIR, { recursive: true });
+            fs.writeFileSync(binPath, buffer);
+            fs.writeFileSync(metaPath, JSON.stringify({
+                mediaType: media.mediaType,
+                mimetype: media.mediaContent.mimetype || '',
+                fileName: media.mediaContent.fileName || ''
+            }));
+            pruneViewOnceCache();
+            console.log(`[Cache] 📸 Vue unique pré-téléchargée (${id}, ${buffer.length} bytes)`);
+        } catch (err) {
+            console.warn(`[Cache] ⚠️ Pré-téléchargement vue unique échoué (${id}):`, err.message);
+        } finally {
+            viewOnceInFlight.delete(id);
+        }
+    })();
+
+    viewOnceInFlight.set(id, task);
+    return task;
+}
+
+async function awaitAndGetCachedViewOnce(id) {
+    if (!id) return null;
+    if (viewOnceInFlight.has(id)) {
+        try { await viewOnceInFlight.get(id); } catch {}
     }
+    return getCachedViewOnce(id);
 }
 
 function hasMediaPayload(message) {
@@ -224,7 +247,17 @@ function scheduleSaveMediaCache() {
 }
 
 function cacheMessage(m) {
-    if (!m?.key?.id || !m?.message) return;
+    if (!m?.key?.id) return;
+    if (m.key.isViewOnce && !m.message) {
+        unavailableViewOnceIds.add(m.key.id);
+        if (unavailableViewOnceIds.size > MAX_CACHED_MESSAGES) {
+            const oldest = unavailableViewOnceIds.values().next().value;
+            unavailableViewOnceIds.delete(oldest);
+        }
+        return;
+    }
+    if (!m.message) return;
+    unavailableViewOnceIds.delete(m.key.id);
     messageStore.set(m.key.id, m);
     if (messageStore.size > MAX_CACHED_MESSAGES) {
         const oldestKey = messageStore.keys().next().value;
@@ -270,13 +303,14 @@ function replyWithTag(sock, jid, quoted, text) {
 }
 
 function getMessageText(msg) {
-    const m = msg.message;
+    const m = extractMessageContent(msg?.message) || msg?.message;
     if (!m) return "";
     return (
         m.conversation ||
         m.extendedTextMessage?.text ||
         m.imageMessage?.caption ||
         m.videoMessage?.caption ||
+        m.documentMessage?.caption ||
         ""
     );
 }
@@ -306,6 +340,8 @@ async function startBot() {
         auth: state,
         logger: pino({ level: "silent" }),
         printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: true,
         getMessage: async (key) => messageStore.get(key?.id)?.message,
     });
 
@@ -325,11 +361,12 @@ async function startBot() {
             
             if (code === DisconnectReason.loggedOut) {
                 console.log("❌ Déconnecté définitivement. Supprime le dossier sessions/ pour reconnecter.");
-            } else {
-                // Reconnexion automatique avec délai
+            } else if (!isReconnecting) {
+                isReconnecting = true;
                 const delay = 5000;
                 console.log(`🔄 Reconnexion dans ${delay/1000} secondes...`);
                 setTimeout(() => {
+                    isReconnecting = false;
                     console.log("🔄 Tentative de reconnexion...");
                     startBot();
                 }, delay);
@@ -355,6 +392,37 @@ async function startBot() {
         console.log(`[Cache] 🔄 Synchronisation historique: ${messages.length} message(s) traités.`);
     });
 
+    sock.ev.on("group-participants.update", async ({ id, participants, action, author }) => {
+        if (action !== "add" || !Array.isArray(participants)) return;
+        for (const p of participants) {
+            const pId = typeof p === "string" ? p : p?.id;
+            const pPhone = typeof p === "string" ? null : p?.phoneNumber;
+            const candidate = pId || pPhone;
+            if (!candidate) continue;
+
+            const banned = db.isUserBanned(id, pId) || (pPhone && db.isUserBanned(id, pPhone));
+            if (!banned) continue;
+
+            const addedByAdmin = author && author !== pId && author !== pPhone;
+            if (addedByAdmin) {
+                if (pId) await db.unbanUser(id, pId);
+                if (pPhone) await db.unbanUser(id, pPhone);
+                continue;
+            }
+
+            try {
+                await sock.groupParticipantsUpdate(id, [candidate], "remove");
+                await sock.sendMessage(id, {
+                    text: `🚫 @${candidate.split("@")[0]} est banni de ce groupe.`,
+                    mentions: [candidate]
+                });
+                console.log(`[BAN] Auto-expulsion de ${candidate} dans ${id}`);
+            } catch (err) {
+                console.error("[BAN] Auto-expulsion échouée:", err.message);
+            }
+        }
+    });
+
     // --- Gestion des messages ---
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
         if (Array.isArray(messages)) {
@@ -363,8 +431,15 @@ async function startBot() {
                 precacheViewOnce(sock, m);
             }
         }
-        if (type !== "notify" || !messages[0]?.message) return;
-        const msg = messages[0];
+        if (type !== "notify" || !Array.isArray(messages)) return;
+        for (const msg of messages) {
+            if (!msg?.message) continue;
+            await handleIncomingMessage(sock, msg);
+        }
+    });
+}
+
+async function handleIncomingMessage(sock, msg) {
         const remoteJid = msg.key.remoteJid;
         const senderId = msg.key.fromMe
             ? sock.user.id.split(':')[0] + '@s.whatsapp.net'
@@ -502,13 +577,22 @@ async function startBot() {
                 if (!senderIsAdmin) return replyWithTag(sock, remoteJid, msg, "⛔ Seuls les admins peuvent utiliser cette commande.");
             }
 
-            await command.run({ sock, msg, args, replyWithTag, commands, db, messageStore, getCachedViewOnce });
+            await command.run({
+                sock,
+                msg,
+                args,
+                replyWithTag,
+                commands,
+                db,
+                messageStore,
+                getCachedViewOnce: awaitAndGetCachedViewOnce,
+                unavailableViewOnceIds
+            });
             await db.incrementCommandCount(senderId);
         } catch (err) {
             console.error(`[ERREUR] Commande "${commandName}" :`, err);
             try { await replyWithTag(sock, remoteJid, msg, "❌ Une erreur est survenue."); } catch { }
         }
-    });
 }
 
 // --- Serveur Express pour QR ---

@@ -9,7 +9,7 @@
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.22.2"
   },
   "keywords": [
     "whatsapp",
@@ -20,7 +20,7 @@
   "author": "Mr. Kuete",
   "license": "ISC",
   "dependencies": {
-    "@distube/ytdl-core": "^4.16.12",
+    "@distube/ytdl-core": "^5.2.3",
     "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "@whiskeysockets/baileys": "^7.0.0-rc.4",
     "axios": "^1.12.2",
