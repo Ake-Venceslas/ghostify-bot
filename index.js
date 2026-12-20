@@ -55,6 +55,19 @@ const commands = new Map();
 const commandFolder = path.join(__dirname, 'commands');
 if (!fs.existsSync(commandFolder)) fs.mkdirSync(commandFolder);
 
+// --- Cache en mémoire des messages récents (pour !extract sur les vues uniques) ---
+const MAX_CACHED_MESSAGES = 500;
+const messageStore = new Map();
+
+function cacheMessage(m) {
+    if (!m?.key?.id || !m?.message) return;
+    messageStore.set(m.key.id, m);
+    if (messageStore.size > MAX_CACHED_MESSAGES) {
+        const oldestKey = messageStore.keys().next().value;
+        messageStore.delete(oldestKey);
+    }
+}
+
 function loadCommands() {
     commands.clear();
     fs.readdirSync(commandFolder)
@@ -166,6 +179,11 @@ async function startBot() {
 
     // --- Gestion des messages ---
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
+        if (Array.isArray(messages)) {
+            for (const m of messages) {
+                cacheMessage(m);
+            }
+        }
         if (type !== "notify" || !messages[0]?.message) return;
         const msg = messages[0];
         const remoteJid = msg.key.remoteJid;
@@ -305,7 +323,7 @@ async function startBot() {
                 if (!senderIsAdmin) return replyWithTag(sock, remoteJid, msg, "⛔ Seuls les admins peuvent utiliser cette commande.");
             }
 
-            await command.run({ sock, msg, args, replyWithTag, commands, db });
+            await command.run({ sock, msg, args, replyWithTag, commands, db, messageStore });
             await db.incrementCommandCount(senderId);
         } catch (err) {
             console.error(`[ERREUR] Commande "${commandName}" :`, err);
